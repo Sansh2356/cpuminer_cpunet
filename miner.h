@@ -136,23 +136,27 @@ void sha256_init(uint32_t *state);
 void sha256_transform(uint32_t *state, const uint32_t *block, int swap);
 void sha256d(unsigned char *hash, const unsigned char *data, int len);
 
-#ifdef USE_ASM
-#if (defined(__APCS_32__) && defined(__ARM_NEON__)) || defined(__ALTIVEC__) || defined(__i386__) || defined(__x86_64__)
+#if defined(__x86_64__)
 #define HAVE_SHA256_4WAY 1
+#define HAVE_SHA256_8WAY 1
 int sha256_use_4way();
+int sha256_use_8way();
 void sha256_init_4way(uint32_t *state);
 void sha256_transform_4way(uint32_t *state, const uint32_t *block, int swap);
-#endif
-#if defined(__x86_64__) && defined(USE_AVX2)
-#define HAVE_SHA256_8WAY 1
-int sha256_use_8way();
 void sha256_init_8way(uint32_t *state);
 void sha256_transform_8way(uint32_t *state, const uint32_t *block, int swap);
-#endif
 #endif
 
 extern int scanhash_sha256d(int thr_id, uint32_t *pdata,
 	const uint32_t *ptarget, uint32_t max_nonce, unsigned long *hashes_done);
+
+/* CPUNet self-check: verify fast-path hashing matches canonical 87-byte hashing. */
+int cpunet_selfcheck(void);
+
+/* Optional detailed benchmarks across implementations (invoked with --benchmark). */
+void sha256_print_impls(void);
+void benchmark_sha256d_all_impls(void);
+void sha256_auto_select_backend(void);
 
 extern unsigned char *scrypt_buffer_alloc(int N);
 extern int scanhash_scrypt(int thr_id, uint32_t *pdata,
@@ -188,6 +192,13 @@ extern pthread_mutex_t applog_lock;
 extern struct thr_info *thr_info;
 extern int longpoll_thr_id;
 extern int stratum_thr_id;
+
+/* Debug flags (defined in cpu-miner.c) */
+extern bool opt_debug_sample_canonical;
+extern bool opt_debug_lax_target;
+
+/* Miner-side instrumentation: record candidate hashes for diagnostics */
+void miner_report_candidate(int thr_id, const uint32_t *pdata, uint32_t nonce, uint32_t top_hint);
 extern struct work_restart *work_restart;
 
 #define JSON_RPC_LONGPOLL	(1 << 0)
@@ -199,6 +210,17 @@ extern json_t *json_rpc_call(CURL *curl, const char *url, const char *userpass,
 void memrev(unsigned char *p, size_t len);
 extern void bin2hex(char *s, const unsigned char *p, size_t len);
 extern char *abin2hex(const unsigned char *p, size_t len);
+
+/* Compare 256-bit values a and b in miner word order (hash[7] is msw).
+ * Returns nonzero if a <= b, 0 otherwise. */
+static inline int words_leq_256(const uint32_t *a, const uint32_t *b)
+{
+    for (int i = 7; i >= 0; --i) {
+        if (a[i] < b[i]) return 1;
+        if (a[i] > b[i]) return 0;
+    }
+    return 1;
+}
 extern bool hex2bin(unsigned char *p, const char *hexstr, size_t len);
 extern int varint_encode(unsigned char *p, uint64_t n);
 extern size_t address_to_script(unsigned char *out, size_t outsz, const char *addr);
@@ -206,20 +228,24 @@ extern int timeval_subtract(struct timeval *result, struct timeval *x,
 	struct timeval *y);
 extern bool fulltest(const uint32_t *hash, const uint32_t *target);
 extern void diff_to_target(uint32_t *target, double diff);
+extern uint64_t diff_to_compact_u64(double diff);
+extern void compact_to_target_words(uint32_t bits, uint32_t target[8]);
 
 struct stratum_job {
-	char *job_id;
-	unsigned char prevhash[32];
-	size_t coinbase_size;
-	unsigned char *coinbase;
-	unsigned char *xnonce2;
-	int merkle_count;
-	unsigned char **merkle;
-	unsigned char version[4];
-	unsigned char nbits[4];
-	unsigned char ntime[4];
-	bool clean;
-	double diff;
+    char *job_id;
+    unsigned char prevhash[32];
+    size_t coinbase_size;
+    unsigned char *coinbase;
+    unsigned char *xnonce2;
+    int merkle_count;
+    unsigned char **merkle;
+    unsigned char version[4];
+    unsigned char nbits[4];
+    unsigned char ntime[4];
+    uint32_t version_mask;
+    bool clean;
+    double diff;          /* legacy relative diff; may be derived from compact */
+    uint32_t compact_bits;/* share target in compact format, if provided */
 };
 
 struct stratum_ctx {
@@ -231,9 +257,10 @@ struct stratum_ctx {
 	curl_socket_t sock;
 	size_t sockbuf_size;
 	char *sockbuf;
-	pthread_mutex_t sock_lock;
+    pthread_mutex_t sock_lock;
 
-	double next_diff;
+    double next_diff;
+    uint32_t next_bits; /* compact difficulty requested by server */
 
 	char *session_id;
 	size_t xnonce1_size;
@@ -260,5 +287,9 @@ extern bool tq_push(struct thread_q *tq, void *data);
 extern void *tq_pop(struct thread_q *tq, const struct timespec *abstime);
 extern void tq_freeze(struct thread_q *tq);
 extern void tq_thaw(struct thread_q *tq);
+
+/* CPUNet modifications */
+void cpunet_serialize_preimage(unsigned char *out87, const uint32_t *header20);
+void cpunet_build_block2(uint32_t *block2, const uint32_t *pdata);
 
 #endif /* __MINER_H__ */
